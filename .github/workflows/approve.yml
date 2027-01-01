@@ -1,0 +1,44 @@
+name: Approve Total desktop release
+run-name: Total v${{ inputs.version }} / ${{ inputs.fingerprint }}
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Reviewed desktop version without v
+        type: string
+        required: true
+      fingerprint:
+        description: SHA-256 fingerprint of the reviewed candidate
+        type: string
+        required: true
+permissions:
+  actions: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Validate candidate identity
+        env:
+          VERSION: ${{ inputs.version }}
+          FINGERPRINT: ${{ inputs.fingerprint }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$FINGERPRINT" =~ ^[0-9a-f]{64}$ ]]
+          printf 'Total v%s\n\nCandidate SHA-256 %s\n' "$VERSION" "$FINGERPRINT" >> "$GITHUB_STEP_SUMMARY"
+  approval:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment: production-release
+    steps:
+      - name: Confirm recorded deployment review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          approved=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
+            --jq 'any(.[]; .state == "approved" and .user.id == 238085924 and any(.environments[]; .name == "production-release"))')
+          test "$approved" = true
