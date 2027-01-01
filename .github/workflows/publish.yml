@@ -1,0 +1,94 @@
+name: Publish approved desktop files
+run-name: Publish Total v${{ inputs.version }} after review ${{ inputs.approval }}
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Approved version without v
+        type: string
+        required: true
+      approval:
+        description: Completed approval workflow run ID
+        type: string
+        required: true
+      revision_digest:
+        description: SHA-256 of the reviewed private revision
+        type: string
+        required: true
+concurrency:
+  group: publish-desktop
+  cancel-in-progress: false
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ inputs.version }}
+      APPROVAL: ${{ inputs.approval }}
+      REVISION_DIGEST: ${{ inputs.revision_digest }}
+    steps:
+      - name: Read the approval and the staged public draft
+        shell: bash
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$APPROVAL" =~ ^[1-9][0-9]+$ ]]
+          [[ "$REVISION_DIGEST" =~ ^[a-f0-9]{64}$ ]]
+          gh api "repos/$GH_REPO/actions/runs/$APPROVAL" > run.json
+          gh api "repos/$GH_REPO/actions/runs/$APPROVAL/approvals" > reviews.json
+          gh release view "v$VERSION" --json databaseId,isDraft,tagName > draft.json
+          gh release download "v$VERSION" --dir packages
+      - name: Verify protected approval, exact file set and signed manifest
+        run: |
+          node <<'NODE'
+          const { createHash, createPublicKey, verify } = require('node:crypto')
+          const { readFileSync, readdirSync } = require('node:fs')
+          const assert = require('node:assert/strict')
+          const { VERSION: version, REVISION_DIGEST: digest, GITHUB_SHA: sha } = process.env
+          const hash = data => createHash('sha256').update(data).digest('hex')
+          const run = require('./run.json')
+          const reviews = require('./reviews.json')
+          const draft = require('./draft.json')
+          assert(draft.isDraft && draft.tagName === 'v' + version)
+          assert(run.workflow_id === 477168599 && run.head_sha === sha && run.head_branch === 'main')
+          assert(run.event === 'workflow_dispatch' && run.run_attempt === 1)
+          assert(run.status === 'completed' && run.conclusion === 'success')
+          assert(reviews.length === 1 && reviews[0].state === 'approved' && reviews[0].user.id === 238085924)
+          assert(reviews[0].environments.some(e => e.id === 32907604398 && e.name === 'production-release'))
+          const base = ['Total-' + version + '-arm64.dmg', 'Total-' + version + '-arm64-mac.zip', 'Total-Setup-' + version + '.exe']
+          const names = [...base, ...base.map(n => n + '.blockmap'), 'latest.yml', 'latest-mac.yml']
+          const manifestFile = 'total-manifest.json'
+          assert.deepEqual(readdirSync('packages').sort(), [...names, manifestFile].sort())
+          const envelope = JSON.parse(readFileSync('packages/' + manifestFile))
+          const key = createPublicKey({ type: 'spki', format: 'der',
+            key: Buffer.from('MCowBQYDK2VwAyEAu/sLnbIOK6Jc4gJxxEktJ56bD+NZWzGc2OFXBibgyCQ=', 'base64') })
+          assert(verify(null, Buffer.from('total-release-manifest:v1\n' + envelope.manifest), key, Buffer.from(envelope.signature, 'base64')))
+          const manifest = JSON.parse(envelope.manifest)
+          assert(manifest.version === version && manifest.format === 1 && manifest.tag === draft.tagName)
+          assert(manifest.assets.length === names.length)
+          const files = names.map(name => {
+            const bytes = readFileSync('packages/' + name)
+            const asset = manifest.assets.find(a => a.name === name)
+            assert(asset.size === bytes.length && asset.sha256 === hash(bytes))
+            assert(asset.sha512 === createHash('sha512').update(bytes).digest('hex'))
+            return [name, asset.sha256]
+          })
+          const fingerprint = hash(JSON.stringify(['total-candidate-v2', version, digest, files]))
+          assert.equal(run.display_title, 'Total v' + version + ' / ' + fingerprint)
+          NODE
+      - name: Confirm the draft still matches and publish
+        shell: bash
+        run: |
+          id=$(jq -er .databaseId draft.json)
+          gh api "repos/$GH_REPO/releases/$id" > current.json
+          jq -e --arg tag "v$VERSION" '.draft and .tag_name == $tag and (.assets | length) == 9' current.json
+          for path in packages/*; do
+            digest="sha256:$(sha256sum "$path" | cut -d' ' -f1)"
+            jq -e --arg name "${path##*/}" --arg digest "$digest" 'any(.assets[]; .name == $name and .digest == $digest)' current.json
+          done
+          gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false -f make_latest=true --jq .html_url
